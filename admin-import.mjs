@@ -562,8 +562,6 @@ function withRequiredColor(offer, productId) {
   const notFound = [];
   const zeroed = [];
   const errors = [];
-  /** @type {Map<string, { weight: string, set: string }>} */
-  const productProps = new Map();
 
   for (const [offerKey, row] of stocksByOffer) {
     const found = offerByArt.get(offerKey);
@@ -584,14 +582,6 @@ function withRequiredColor(offer, productId) {
     if (row.weight != null && String(row.weight).trim() !== "") {
       const weightNum = parseOptionalNumber(row.weight);
       if (weightNum != null) next.Weight = weightNum;
-    }
-
-    const parentArt = String(row.artNo || "").trim();
-    if (parentArt) {
-      productProps.set(parentArt.toLowerCase(), {
-        weight: String(row.weight ?? "").trim(),
-        set: String(row.set ?? "").trim(),
-      });
     }
 
     const changed =
@@ -649,23 +639,6 @@ function withRequiredColor(offer, productId) {
     }
   }
 
-  // Set — свойство товара. Вес уже пишем в offer.Weight.
-  // CSV для свойств без модификаций (только Артикул + Set).
-  const setRows = [];
-  for (const [artKey, props] of productProps) {
-    if (!props.set) continue;
-    const artNo =
-      [...productIdByArt.entries()].find(([k]) => k === artKey)?.[0] || artKey;
-    // restore original casing from stocks rows
-    const sample = rows.find(
-      (r) => String(r.artNo || "").trim().toLowerCase() === artKey,
-    );
-    setRows.push({
-      artNo: sample?.artNo || artNo,
-      set: props.set,
-    });
-  }
-
   log(
     `[sync] offers updated=${updated.length} zeroed=${zeroed.length} notFound=${notFound.length} errors=${errors.length}`,
   );
@@ -678,30 +651,118 @@ function withRequiredColor(offer, productId) {
     zeroedArts: zeroed,
     notFoundArts: notFound,
     errorLines: errors,
-    setRows,
     Update: updated.length,
     Add: 0,
     Error: errors.length,
   };
 }
 
-/**
- * CSV только для свойства Set (без модификаций/размеров/цены/остатка).
- */
-export function buildSetPropertyCsv(setRows) {
-  const out = ["Артикул;Свойство: Set"];
-  for (const row of setRows) {
-    out.push(`${escapeCsvSimple(row.artNo)};${escapeCsvSimple(row.set)}`);
+
+export async function syncProductSets({ adminBaseUrl, email, password, rows, dryRun }) {
+  const desiredByArt = new Map();
+  for (const { artNo, set } of rows) {
+    const key = artNo.trim().toLowerCase();
+    const value = [...new Set(set.split(",").map(part => part.trim()).filter(Boolean))].join(",");
+    const previous = desiredByArt.get(key);
+    if (previous && value && previous !== value) throw new Error("Conflicting Set values for " + artNo);
+    if (!previous) desiredByArt.set(key, value);
   }
-  return `${out.join("\r\n")}\r\n`;
-}
 
-function escapeCsvSimple(value) {
-  const s = String(value ?? "");
-  if (/[;"\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
-  return s;
-}
+  const root = adminBaseUrl.replace(/\/$/, "");
+  const apiBase = root + "/adminv3";
+  const jar = new Map();
+  await adminLogin(root, email, password, jar);
+  const token = await fetchAntiforgeryToken(apiBase, jar);
 
+  async function get(endpoint, referer) {
+    const response = await adminFetch(apiBase + endpoint, {
+      redirect: "manual",
+      headers: { ...authHeaders(jar, token), Referer: apiBase + referer },
+    });
+    if (!response.ok) throw new Error(endpoint + " HTTP " + response.status);
+    return response.json();
+  }
+
+  const catalog = await get("/catalog/getcatalog?ItemsPerPage=999999&Page=1&categoryId=0&search=&showMethod=AllProducts", "/catalog?showMethod=AllProducts");
+  const products = catalog?.DataItems ?? catalog?.obj?.DataItems;
+  if (!Array.isArray(products) || !products.length ||
+      Number(catalog?.TotalItems ?? catalog?.obj?.TotalItems) > products.length) {
+    throw new Error("Incomplete AdvantShop catalog");
+  }
+
+  async function readSet(id) {
+    const result = await get("/product/getProperties?productId=" + id, "/product/edit/" + id);
+    if (!Array.isArray(result.Groups)) throw new Error("Cannot read Set for product " + id);
+    const properties = result.Groups.flatMap(group => group.Properties ?? [])
+      .filter(property => property.Name?.trim().toLowerCase() === "set");
+    if (properties.length > 1) throw new Error("Multiple Set properties for product " + id);
+    return properties[0];
+  }
+
+  const planned = [];
+  const found = new Set();
+  const getArt = product => String(product.ProductArtNo ?? product.ArtNo ?? product.artNo ?? "").trim();
+  const matched = products.filter(product => desiredByArt.has(getArt(product).toLowerCase()));
+  if (!matched.length) throw new Error("No Set articles matched in AdvantShop");
+  for (let i = 0; i < matched.length; i += 8) {
+    const batch = await Promise.all(matched.slice(i, i + 8).map(async product => {
+      const art = getArt(product);
+      const key = art.toLowerCase();
+      if (found.has(key)) throw new Error("Duplicate product article " + art);
+      found.add(key);
+      const id = Number(product.ProductId ?? product.productId);
+      if (!id) throw new Error("Missing product ID for " + art);
+      const desired = desiredByArt.get(key);
+      const property = await readSet(id);
+      const current = property?.SelectedPropertyValues ?? [];
+      if (current.some(item => !item.PropertyValueId || typeof item.Value !== "string")) {
+        throw new Error("Invalid Set values for " + art);
+      }
+      if (desired ? current.length === 1 && current[0].Value === desired : current.length === 0) return null;
+      return { id, art, desired, property, current };
+    }));
+    planned.push(...batch.filter(Boolean));
+  }
+
+  const missing = [...desiredByArt.keys()].filter(key => !found.has(key));
+  console.log("[sync] Set plan: matched=" + found.size + " change=" + planned.filter(item => item.desired).length +
+    " clear=" + planned.filter(item => !item.desired).length + " notFound=" + missing.length);
+  if (missing.length) console.log("[sync] Set products absent in AdvantShop: " + missing.join(", "));
+  if (dryRun) {
+    for (const item of planned) console.log("[sync] Set plan " + item.art + ": " + item.current.map(v => v.Value).join(" | ") + " -> " + (item.desired || "(empty)"));
+    return;
+  }
+  for (const { id, art, desired, property, current } of planned) {
+    const editToken = await fetchProductEditToken(apiBase, jar, id);
+    async function post(endpoint, data) {
+      const response = await adminFetch(apiBase + "/product/" + endpoint, {
+        method: "POST",
+        redirect: "manual",
+        headers: { ...authHeaders(jar, editToken), Referer: apiBase + "/product/edit/" + id, "Content-Type": "application/json;charset=utf-8" },
+        body: JSON.stringify({ ProductId: id, ...data }),
+      });
+      if (!response.ok || (await response.json()).result !== true) throw new Error("Set " + endpoint + " failed for " + art);
+    }
+
+    if (desired && !current.some(value => value.Value === desired)) {
+      await post("AddPropertyWithValue", {
+        ...(property ? { PropertyId: property.PropertyId } : { PropertyName: "Set" }),
+        PropertyValue: desired,
+      });
+      const stored = (await readSet(id))?.SelectedPropertyValues ?? [];
+      if (!stored.some(value => value.Value === desired)) throw new Error("New Set not saved for " + art);
+    }
+    for (const value of current) {
+      if (!desired || value.Value !== desired) await post("deletePropertyValue", { PropertyValueId: value.PropertyValueId });
+    }
+    const stored = (await readSet(id))?.SelectedPropertyValues ?? [];
+    if (desired ? stored.length !== 1 || stored[0].Value !== desired : stored.length !== 0) {
+      throw new Error("Set verification failed for " + art);
+    }
+    console.log("[sync] Set verified: " + art);
+  }
+  console.log("[sync] Set done: checked=" + found.size + " changed=" + planned.length);
+}
 /**
  * Читает текущие Размер/Цвет модификаций из админки AdvantShop.
  * @deprecated CSV с Size всё равно ломает карточку — используйте syncStocksViaAdminOffers.

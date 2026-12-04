@@ -50,9 +50,8 @@ import { fileURLToPath } from "node:url";
 import iconv from "iconv-lite";
 import {
   classifyImportArts,
-  importCsvViaAdmin,
+  syncProductSets,
   syncStocksViaAdminOffers,
-  buildSetPropertyCsv,
 } from "./admin-import.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -63,6 +62,7 @@ loadEnvFile(join(root, ".env"));
 
 const args = new Set(process.argv.slice(2));
 const dryRun = args.has("--dry-run");
+const setOnly = args.has("--set-only");
 const localFileArg = getArgValue("--file");
 
 const config = {
@@ -281,6 +281,9 @@ async function probeAdminConnectivity() {
 }
 
 async function main() {
+  if (setOnly && (config.uploadMode !== "admin" || !localFileArg || config.maxRows)) {
+    throw new Error("--set-only requires admin mode, --file and no row limit");
+  }
   logAdminEnvDiagnostics();
   mkdirSync(config.workDir, { recursive: true });
 
@@ -319,7 +322,7 @@ async function main() {
   const hash = sha1(text);
   const hashPath = join(config.workDir, "last-hash.txt");
 
-  if (config.skipIfUnchanged && existsSync(hashPath)) {
+  if (!setOnly && config.skipIfUnchanged && existsSync(hashPath)) {
     const prev = readFileSync(hashPath, "utf8").trim();
     if (prev === hash) {
       console.log("[sync] file unchanged, skip import");
@@ -352,6 +355,18 @@ async function main() {
       );
     }
 
+    const setOptions = {
+      adminBaseUrl: config.admin.baseUrl,
+      email: config.admin.email,
+      password: config.admin.password,
+      rows: syncRows,
+      dryRun: dryRun || !config.postEnabled,
+    };
+    if (setOnly) {
+      await syncProductSets(setOptions);
+      return;
+    }
+
     let missingAction = config.admin.missingAction;
     if (config.maxRows > 0 && missingAction !== "none" && missingAction !== "0") {
       console.warn(
@@ -374,40 +389,7 @@ async function main() {
       log: console.log,
     });
 
-    // Set — отдельный CSV только со свойством, без размеров/модификаций/цены.
-    if (
-      !dryRun &&
-      config.postEnabled &&
-      Array.isArray(stats.setRows) &&
-      stats.setRows.length
-    ) {
-      const setCsv = buildSetPropertyCsv(stats.setRows);
-      const setPath = join(config.workDir, "advantshop-set-only.csv");
-      writeFileSync(setPath, encodeCsvOutput(setCsv));
-      console.log(
-        `[sync] importing Set property for ${stats.setRows.length} product(s) (no sizes/offers)`,
-      );
-      try {
-        const setStats = await importCsvViaAdmin({
-          adminBaseUrl: config.admin.baseUrl,
-          email: config.admin.email,
-          password: config.admin.password,
-          csvBuffer: encodeCsvOutput(setCsv),
-          filename: "stocks-set-only.csv",
-          encoding: config.outEncoding,
-          onlyUpdateProducts: true,
-          productActionType: "none",
-          log: console.log,
-        });
-        console.log(
-          `[sync] Set import done: update=${setStats.Update || 0} error=${setStats.Error || 0}`,
-        );
-      } catch (error) {
-        console.warn(
-          `[sync] Set property import failed: ${error?.message || error}`,
-        );
-      }
-    }
+    if (!config.maxRows && !setOptions.dryRun) await syncProductSets(setOptions);
 
     writeFileSync(
       join(config.workDir, "last-response.txt"),
@@ -704,6 +686,7 @@ function transformToAdvantShopCsv(sourceText) {
     rawRows.push({ artNo, offer, amount, price, weight, set });
   }
 
+  if (config.uploadMode === "admin" && idx.set < 0) throw new Error("Set column is missing");
   const { rows, duplicateKeys } = dedupeStockRows(rawRows);
 
   if (!rows.length) {
