@@ -617,7 +617,7 @@ function withRequiredColor(offer, productId) {
   if (zeroMissing) {
     for (const [offerKey, found] of offerByArt) {
       // Остаток подарочного пакета ведётся в AdvantShop, пока его нет в 1С.
-      if (offerKey === "12896-1" || stocksByOffer.has(offerKey)) continue;
+      if (offerKey === "12896" || offerKey === "12896-1" || stocksByOffer.has(offerKey)) continue;
       const amountNow = Number(found.offer.Amount ?? 0);
       if (!Number.isFinite(amountNow) || amountNow === 0) continue;
 
